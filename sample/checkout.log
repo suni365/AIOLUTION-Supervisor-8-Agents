@@ -1,0 +1,4 @@
+INFO storefront started
+ERROR checkout request timed out after 3000ms
+ERROR checkout request timed out after 3000ms
+WARN upstream latency above threshold
