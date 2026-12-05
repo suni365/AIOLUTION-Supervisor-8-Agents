@@ -1,1 +1,1 @@
-{"name":"aiolution","private":true,"type":"module","scripts":{"build":"vite build"},"dependencies":{"lucide-react":"0.468.0","react":"19.2.1","react-dom":"19.2.1","vite":"7.2.6"}}
+{"name":"aiolution","private":true,"type":"module","scripts":{"build":"vite build","test":"node --test src/workflow-state.test.js src/approval-integration.test.js"},"dependencies":{"lucide-react":"0.468.0","react":"19.2.1","react-dom":"19.2.1","vite":"7.2.6"},"devDependencies":{"jsdom":"^26.1.0"}}

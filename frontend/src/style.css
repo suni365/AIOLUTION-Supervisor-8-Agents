@@ -109,3 +109,8 @@ input,select,textarea{width:100%;color:var(--text);background:var(--sidebar);bor
 .approval-item .row-title strong{font-size:16px}
 .approval-item .action-row,.dialog .action-row{margin-bottom:0}
 .review-notice{color:var(--mint);margin-bottom:12px}
+
+.review-details{border:1px solid var(--border);border-radius:8px;padding:10px;margin:12px 0;overflow-wrap:anywhere}
+.review-details summary{cursor:pointer;color:var(--purple);font-weight:650}
+.review-details dl{display:grid;grid-template-columns:minmax(90px,auto) minmax(0,1fr);gap:7px 12px}
+.review-details dt{color:var(--muted)}.review-details dd{margin:0;overflow-wrap:anywhere}

@@ -60,11 +60,19 @@ def transition(run, action, actor, expected, reason):
     if action in ("approve", "reject") and status == stage["status"] == "Awaiting Approval":
         event(run, actor, action.capitalize() + (f": {reason}" if reason else ""),
               decision=action, comment=reason, agent=stage["agent"], stage=run["cursor"])
-        stage["status"] = "Completed" if action == "approve" else "Failed"
+        stage["status"] = "Completed" if action == "approve" else "Running"
         if action == "reject":
-            run["status"] = "Failed"
+            stage.setdefault("rework_history", []).append({
+                "result": stage["result"], "comment": reason, "reviewer": actor, "at": now()
+            })
+            stage["review_feedback"] = reason or "Reviewer requested another review."
+            stage["result"] = None
+            run.update(status="Running", attempt=0)
+            event(run, "Supervisor", f"Returned {AGENTS[stage['agent']].name} for rework.",
+                  agent=stage["agent"], stage=run["cursor"])
         elif run["cursor"] == len(run["stages"]) - 1:
             run["status"] = "Completed"
+            event(run, "Supervisor", "All selected stages approved; workflow completed.")
         else:
             run["cursor"] += 1
             run["stages"][run["cursor"]]["status"] = run["status"] = "Running"
@@ -103,7 +111,12 @@ async def execute(snapshot):
             f"{AGENTS[entry['agent']].name}: {entry['result']['body'][:2000]}"
             for entry in snapshot["stages"][:index] if entry["status"] == "Completed"
         )
+        feedback = stage.get("review_feedback")
+        if feedback:
+            prior += "\nReviewer feedback for rework: " + feedback
         result = await asyncio.to_thread(run_agent, stage["agent"], snapshot["task"], prior)
+        if feedback and result.get("mode") in ("simulation", "sample fixture"):
+            result["body"] += "\n\nSimulation rework — reviewer feedback: " + feedback
         body = result.get("body")
         if not isinstance(body, str) or not body.strip() or len(body) > 20000:
             raise ValueError("Invalid agent response")
@@ -120,7 +133,9 @@ async def execute(snapshot):
     if result:
         stage["result"] = result
         stage["status"] = current["status"] = "Awaiting Approval"
-        event(current, "Supervisor", f"Validated response format for {AGENTS[stage['agent']].name}. Human review requested.")
+        validation = f"Validated response format for {AGENTS[stage['agent']].name}. Human review requested."
+        stage["validation"] = {"message": validation, "at": now()}
+        event(current, "Supervisor", validation, agent=stage["agent"], stage=index)
     else:
         current["attempt"] += 1
         if current["attempt"] >= 2:
@@ -149,3 +164,4 @@ async def worker():
         for task in active.values():
             task.cancel()
         await asyncio.gather(*active.values(), return_exceptions=True)
+

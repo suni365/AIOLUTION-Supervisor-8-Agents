@@ -45,7 +45,7 @@ def test_complete_demo(client):
             assert "PASS" in run["stages"][index]["result"]["body"]
         assert action(client, run, "approve").status_code == 200
     run = wait_for(client, run["id"], "Completed")
-    assert len([entry for entry in run["history"] if entry["message"] == "Approve"]) == len(AGENTS)
+    assert len([entry for entry in run["history"] if entry.get("decision") == "approve"]) == len(AGENTS)
     assert client.get(f"/api/workflows/{run['id']}/report").headers["content-disposition"].startswith("attachment")
     assert action(client, run, "restart").json()["id"] != run["id"]
 
@@ -59,10 +59,9 @@ def test_gate_reject_pause_retry_and_cancel(client):
     assert action(client, run, "approve").status_code == 409
     run = action(client, paused, "resume").json()
     run = action(client, run, "reject", reason="Evidence incomplete").json()
-    assert run["status"] == "Failed"
-    assert run["history"][-1]["message"] == "Reject: Evidence incomplete"
-    run = action(client, run, "retry").json()
     assert run["status"] == "Running"
+    assert run["history"][-2]["message"] == "Reject: Evidence incomplete"
+    assert run["stages"][0]["review_feedback"] == "Evidence incomplete"
     assert action(client, run, "cancel").json()["status"] == "Cancelled"
 
 
@@ -163,10 +162,46 @@ def test_review_comments_delegation_and_rejection_survive_restart(client):
 
     second = wait_for(client, run["id"], "Awaiting Approval")
     rejected = action(client, second, "reject", reason="Need upstream traces").json()
-    assert rejected["status"] == "Failed"
+    assert rejected["status"] == "Running"
+    assert rejected["cursor"] == 1
     assert rejected["stages"][0]["status"] == "Completed"
-    assert rejected["history"][-1]["comment"] == "Need upstream traces"
-    assert rejected["history"][-1]["agent"] == 1
+    assert rejected["history"][-2]["comment"] == "Need upstream traces"
+    assert rejected["history"][-2]["agent"] == 1
+    assert rejected["stages"][1]["rework_history"][0]["result"] == second["stages"][1]["result"]
+    assert action(client, second, "approve").status_code == 409
+    revised = wait_for(client, run["id"], "Awaiting Approval")
+    assert revised["cursor"] == 1
+    assert "Need upstream traces" in revised["stages"][1]["result"]["body"]
+    finished = action(client, revised, "approve").json()
+    assert finished["status"] == "Completed"
 
     with TestClient(main.app) as restarted:
-        assert restarted.get(f"/api/workflows/{run['id']}/report").json() == rejected
+        assert restarted.get(f"/api/workflows/{run['id']}/report").json() == finished
+
+
+
+def test_single_agent_approval_and_duplicate_submission(client):
+    assert client.post("/api/workflows", json={"title": "Single", "task": "ERROR timeout", "scope": "single"}).status_code == 422
+    run = client.post("/api/workflows", json={"title": "Single", "task": "ERROR timeout", "scope": "single", "agent": 0}).json()
+    review = wait_for(client, run["id"], "Awaiting Approval")
+    assert len(review["stages"]) == 1
+    assert review["stages"][0]["validation"]["message"]
+    finished = action(client, review, "approve", reason="Confirmed").json()
+    assert finished["status"] == "Completed"
+    assert finished["stages"][0]["status"] == "Completed"
+    assert action(client, review, "approve").status_code == 409
+    assert action(client, finished, "approve").status_code == 409
+    assert not any(item["status"] == "Awaiting Approval" for item in client.get("/api/workflows").json())
+
+
+def test_viewer_cannot_approve_or_reject(client, monkeypatch):
+    run = client.post("/api/demo").json()
+    pending = wait_for(client, run["id"], "Awaiting Approval")
+    monkeypatch.setenv("AUTH_MODE", "token")
+    monkeypatch.setenv("SECURE_COOKIE", "0")
+    monkeypatch.setenv("VIEWER_TOKEN", "viewer-fixture")
+    assert action(client, pending, "approve").status_code == 401
+    assert client.post("/api/login", json={"token": "viewer-fixture"}).status_code == 200
+    assert action(client, pending, "approve").status_code == 403
+    assert action(client, pending, "reject").status_code == 403
+    assert client.get("/api/workflows").json()[0] == pending

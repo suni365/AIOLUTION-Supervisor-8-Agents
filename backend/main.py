@@ -100,7 +100,8 @@ async def list_workflows(user=Depends(member)):
 class Submission(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     task: str = Field(min_length=1, max_length=12000)
-    scope: Literal["full", "diagnostics", "release", "report"] = "full"
+    scope: Literal["full", "diagnostics", "release", "report", "single"] = "full"
+    agent: int | None = Field(default=None, ge=0, lt=len(AGENTS))
 
 
 @app.post("/api/workflows", status_code=201)
@@ -108,7 +109,10 @@ async def submit(data: Submission, user=Depends(operator)):
     stages = {"full": PIPELINE, "diagnostics": (0, 1), "release": (2, 4, 5, 3), "report": (6, 7)}
     if not data.title.strip() or not data.task.strip():
         raise HTTPException(422, "Enter a title and task.")
-    return supervisor.create(data.title.strip(), data.task.strip(), stages[data.scope], user[1])
+    if data.scope == "single" and data.agent is None:
+        raise HTTPException(422, "Select a single agent.")
+    selected = (data.agent,) if data.scope == "single" else stages[data.scope]
+    return supervisor.create(data.title.strip(), data.task.strip(), selected, user[1])
 
 
 @app.post("/api/demo", status_code=201)
@@ -183,3 +187,4 @@ if dist.is_dir():
     @app.get("/", include_in_schema=False)
     async def index():
         return FileResponse(dist / "index.html")
+

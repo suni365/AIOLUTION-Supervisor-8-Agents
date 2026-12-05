@@ -1,4 +1,4 @@
-import React, {useEffect, useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {
   Activity, ArrowDownToLine, ArrowRight, AudioLines, Bell, Bot, Check, ChevronDown,
@@ -7,6 +7,7 @@ import {
   ChartNoAxesCombined, Cpu, FlaskConical, ShieldCheck, Zap
 } from 'lucide-react';
 import './style.css';
+import {mergeRuns} from './workflow-state.js';
 
 const agentIcons = [Radar, ScanSearch, Code2, Rocket, FlaskConical, GitBranch, FileText, ChartNoAxesCombined];
 const colors = ['cyan', 'violet', 'blue', 'amber', 'mint', 'pink', 'indigo', 'orange'];
@@ -23,11 +24,19 @@ const time = date => new Date(date).toLocaleString();
 const tone = status => status.toLowerCase().replaceAll(' ', '-');
 
 async function request(path, body) {
-  const response = await fetch('/api' + path, body === undefined ? {} : {
-    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  const response = await fetch('/api' + path, {
+    cache:'no-store', credentials:'same-origin',
+    signal:AbortSignal.timeout(15000),
+    ...(body === undefined ? {} : {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)})
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Check your input and try again.');
+  let result;
+  try { result = await response.json(); }
+  catch { throw new Error('The server returned an unexpected response. Refresh the preview and try again.'); }
+  if (!response.ok) {
+    const error = new Error(typeof result.detail === 'string' ? result.detail : 'Check your input and try again.');
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -35,17 +44,33 @@ function Status({children}) {
   return <span className={'status ' + tone(children)}><i/>{children}</span>;
 }
 
-function ReviewControls({busy, onDecision}) {
+function ReviewControls({busy, onDecision, item, stage, agentName}) {
   const [comment, setComment] = useState('');
+  const [decisionError, setDecisionError] = useState('');
+  async function decide(action) {
+    setDecisionError('');
+    try { await onDecision(action, comment); }
+    catch (err) { setDecisionError(err.message); }
+  }
   return <>
+    <details className="review-details">
+      <summary>Task details and supervisor validation</summary>
+      <dl><dt>Workflow ID</dt><dd>{item.id}</dd><dt>Task ID</dt><dd>{item.id}:{item.cursor + 1}</dd>
+        <dt>Agent</dt><dd>{agentName}</dd>
+        <dt>Supervisor validation</dt><dd>{stage.validation?.message || [...item.history].reverse().find(event=>event.actor==='Supervisor' && event.message.includes('Validated response format'))?.message || 'Validation details unavailable'}</dd></dl>
+      <strong>Input / supporting evidence</strong><pre>{item.task}</pre>
+      {stage.review_feedback && <p>Reviewer feedback: {stage.review_feedback}</p>}
+      <strong>Agent output</strong><pre>{stage.result?.body || 'No output available'}</pre>
+    </details>
     <label>Reviewer comments
       <textarea rows={2} maxLength={500} value={comment} onChange={event=>setComment(event.target.value)}
         placeholder="Optional comment for the audit history"/>
     </label>
     <div className="action-row">
-      <button className="primary" disabled={busy} onClick={()=>onDecision('approve', comment)}>Approve</button>
-      <button className="secondary" disabled={busy} onClick={()=>onDecision('reject', comment)}>Reject</button>
+      <button type="button" className="primary" disabled={busy} onClick={()=>decide('approve')}>{busy ? 'Saving…' : 'Approve & Continue'}</button>
+      <button type="button" className="secondary" disabled={busy} onClick={()=>decide('reject')}>Reject & Rework</button>
     </div>
+    {decisionError && <p className="error" role="alert">{decisionError}</p>}
   </>;
 }
 
@@ -63,10 +88,12 @@ function App() {
   const [mobile,setMobile] = useState(false);
   const [error,setError] = useState('');
   const [busy,setBusy] = useState(false);
+  const mutationInFlight = useRef(false);
   const [reason,setReason] = useState('');
   const [title,setTitle] = useState('');
   const [task,setTask] = useState('');
   const [scope,setScope] = useState('full');
+  const [singleAgent,setSingleAgent] = useState(0);
   const [token,setToken] = useState('');
   const [login,setLogin] = useState(false);
 
@@ -92,14 +119,23 @@ function App() {
     function connect(){
       socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
       socket.onopen = ()=>setOnline(true);
-      socket.onmessage = event=>setRuns(JSON.parse(event.data));
+      socket.onmessage = event=>{ if (!closed) { try { const incoming=JSON.parse(event.data); setRuns(current=>mergeRuns(current,incoming)); } catch { /* HTTP polling will reconcile. */ } } };
       socket.onclose = ()=>{
         setOnline(false);
         if (!closed) retry = setTimeout(connect, 1800);
       };
     }
     connect();
-    return ()=>{closed = true; clearTimeout(retry); socket?.close();};
+    // Keep workflow state current even if the preview proxy interrupts WebSockets.
+    let polling = false;
+    const poll = setInterval(async ()=>{
+      if (polling) return;
+      polling = true;
+      try { const incoming = await request('/workflows'); if (!closed) setRuns(current=>mergeRuns(current,incoming)); }
+      catch { /* Mutations report their own errors; polling retries. */ }
+      finally { polling = false; }
+    }, 2000);
+    return ()=>{closed = true; clearInterval(poll); clearTimeout(retry); socket?.close();};
   },[config,login]);
 
   const agents = config?.agents || fallback;
@@ -128,25 +164,30 @@ function App() {
   }
   function openRun(id){setSelected(id);setReason('');go('Workflows');}
   async function mutate(path, body, navigate = true, keepModal = false) {
-    if (busy) return;
+    if (mutationInFlight.current) return;
+    mutationInFlight.current = true;
     setBusy(true);setError('');setNotice('');
     try{
       const result = await request(path,body);
-      setRuns(current=>[result,...current.filter(item=>item.id !== result.id)].sort((a,b)=>b.created.localeCompare(a.created)));
+      setRuns(current=>mergeRuns(current,[result]));
       if (!keepModal) setModal(null);
       if (navigate) openRun(result.id);
       else setReason('');
       return result;
-    }catch(err){setError(err.message);}
-    finally{setBusy(false);}
+    }catch(err){
+      setError(err.name === 'TimeoutError' ? 'The server did not respond. Refresh the workflow before trying again.' : err.message);
+      try { const incoming = await request('/workflows'); setRuns(current=>mergeRuns(current,incoming)); } catch { /* Keep the original error visible. */ }
+      if (keepModal) throw new Error(err.name === 'TimeoutError' ? 'The server did not respond. Refresh the workflow before trying again.' : err.message);
+    }
+    finally{mutationInFlight.current = false;setBusy(false);}
   }
 
   function reviewControls(item, stage) {
-    if (!canWrite || item?.status !== 'Awaiting Approval' || item.stages[item.cursor] !== stage) return null;
-    return <ReviewControls key={item.id + ':' + item.version} busy={busy} onDecision={async (action, reason)=>{
+    if (!canWrite || item?.status !== 'Awaiting Approval' || !stage || stage.status !== 'Awaiting Approval' || item.stages[item.cursor]?.agent !== stage.agent) return null;
+    return <ReviewControls key={item.id + ':' + item.version} busy={busy} item={item} stage={stage} agentName={agents[stage.agent].name} onDecision={async (action, reason)=>{
       const result = await mutate('/workflows/'+item.id+'/'+action, {version:item.version, reason}, false, true);
       if (result) {
-        const message = action === 'reject' ? 'Rejected. The Supervisor stopped this workflow.'
+        const message = action === 'reject' ? 'Rejected. The Supervisor returned this task to the same agent for rework.'
           : result.status === 'Completed' ? 'Approved. The workflow is complete.'
           : 'Approved. The Supervisor delegated the next stage to ' + agents[result.stages[result.cursor].agent].name + '.';
         setNotice(message);
@@ -229,6 +270,7 @@ function App() {
               <button className="row-title" onClick={()=>openRun(item.id)}><strong>{item.title}</strong><small>{agents[stage.agent].name} · Stage {item.cursor+1} of {item.stages.length}</small></button>
               <Status>{item.status}</Status>
             </div>
+            <p>Review this agent's output and choose a decision below.</p>
             {stage.result && <pre>{stage.result.body}</pre>}
             {reviewControls(item, stage)}
           </article>;
@@ -241,10 +283,11 @@ function App() {
     </main>
     {modal && <div className="backdrop" onClick={closeModal}><section className="panel dialog" role="dialog" aria-modal="true" aria-label={modal==='new'?'New workflow':'Agent details'} onClick={e=>e.stopPropagation()}>
       <button className="icon-button close" aria-label="Close dialog" onClick={closeModal}><X size={20}/></button>
-      {modal==='new' ? <form onSubmit={e=>{e.preventDefault();mutate('/workflows',{title,task,scope});}}>
+      {modal==='new' ? <form onSubmit={e=>{e.preventDefault();mutate('/workflows',{title,task,scope,...(scope==='single'?{agent:singleAgent}:{})});}}>
         <h2>New workflow</h2><label>Workflow title<input required autoFocus maxLength={120} value={title} onChange={e=>setTitle(e.target.value)} placeholder="Checkout incident investigation"/></label>
         <label>Task and evidence<textarea required maxLength={12000} rows={6} value={task} onChange={e=>setTask(e.target.value)} placeholder="Describe the task and paste relevant application logs"/></label>
-        <label>Workflow scope<select value={scope} onChange={e=>setScope(e.target.value)}><option value="full">Full lifecycle · 8 agents</option><option value="diagnostics">Incident diagnostics</option><option value="release">Release readiness</option><option value="report">Documentation and reporting</option></select></label>
+        <label>Workflow scope<select value={scope} onChange={e=>setScope(e.target.value)}><option value="full">Full lifecycle · 8 agents</option><option value="single">Single agent</option><option value="diagnostics">Incident diagnostics</option><option value="release">Release readiness</option><option value="report">Documentation and reporting</option></select></label>
+        {scope==='single' && <label>Select agent<select value={singleAgent} onChange={e=>setSingleAgent(Number(e.target.value))}>{agents.map((a,i)=><option key={i} value={i}>{a.name}</option>)}</select></label>}
         {error && <p className="error" role="alert">{error}</p>}<button className="primary" disabled={busy}>Submit workflow <ArrowRight size={16}/></button></form> : <>
         <div className="eyebrow">AGENT {String(agent+1).padStart(2,'0')}</div><h2>{agents[agent].name}</h2><p>{agents[agent].scope || agents[agent].category}</p>
         <Status>{agentStage?.status || 'Idle'}</Status>
@@ -259,3 +302,4 @@ function App() {
 }
 
 createRoot(document.getElementById('root')).render(<App/>);
+
